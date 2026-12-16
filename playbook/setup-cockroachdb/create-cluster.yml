@@ -226,6 +226,7 @@
         - "{{ crdb_ca_dir }}/ca.crt"
         - "{{ crdb_certs_dir }}/ca.key"
       register: _crdb_ca_stats
+      when: not (crdb_insecure | default(false) | bool)
 
     - name: Set CA existence facts
       ansible.builtin.set_fact:
@@ -233,11 +234,13 @@
         _crdb_ca_key_in_ca: "{{ _crdb_ca_stats.results[1].stat.exists }}"
         _crdb_ca_crt_in_ca: "{{ _crdb_ca_stats.results[2].stat.exists }}"
         _crdb_ca_key_in_certs: "{{ _crdb_ca_stats.results[3].stat.exists }}"
+      when: not (crdb_insecure | default(false) | bool)
 
     - name: Check existing node certificate
       ansible.builtin.stat:
         path: "{{ crdb_certs_dir }}/node.crt"
       register: _crdb_node_crt
+      when: not (crdb_insecure | default(false) | bool)
 
     - name: Copy existing CA cert from ca_dir to certs_dir if needed
       ansible.builtin.copy:
@@ -248,6 +251,7 @@
         group: "{{ crdb_group }}"
         remote_src: true
       when:
+        - not (crdb_insecure | default(false) | bool)
         - not _crdb_ca_crt_in_certs
         - _crdb_ca_crt_in_ca
 
@@ -257,7 +261,9 @@
         --certs-dir={{ crdb_certs_dir }}
         --ca-key={{ crdb_ca_dir }}/ca.key
         --overwrite
-      when: not _crdb_ca_crt_in_certs and not _crdb_ca_crt_in_ca
+      when:
+        - not (crdb_insecure | default(false) | bool)
+        - not _crdb_ca_crt_in_certs and not _crdb_ca_crt_in_ca
       changed_when: true
 
     - name: Copy ca.crt to ca_dir for safekeeping (when ca_dir != certs_dir)
@@ -269,6 +275,7 @@
         group: root
         remote_src: true
       when:
+        - not (crdb_insecure | default(false) | bool)
         - crdb_ca_dir != crdb_certs_dir
         - not _crdb_ca_crt_in_ca
 
@@ -280,6 +287,7 @@
                public_ip | default(''), ansible_host | default(''),
                'localhost', '127.0.0.1'] + (crdb_extra_sans | default([])))
              | select('string') | select('!=','') | unique | list }}
+      when: not (crdb_insecure | default(false) | bool)
 
     - name: Create Node certificate
       ansible.builtin.command: >
@@ -288,6 +296,7 @@
         --certs-dir={{ crdb_certs_dir }}
         --ca-key={{ crdb_ca_dir }}/ca.key
         --overwrite
+      when: not (crdb_insecure | default(false) | bool)
       changed_when: true
 
     - name: Create Client root certificate (for SQL admin)
@@ -296,6 +305,7 @@
         --certs-dir={{ crdb_certs_dir }}
         --ca-key={{ crdb_ca_dir }}/ca.key
         --overwrite
+      when: not (crdb_insecure | default(false) | bool)
       changed_when: true
 
     - name: Secure certificate permissions (certs_dir 0700, .crt 0644, .key 0600)
@@ -308,6 +318,7 @@
         chown root:root {{ crdb_ca_dir }}/ca.key
       args:
         executable: /bin/bash
+      when: not (crdb_insecure | default(false) | bool)
       changed_when: true
 
     - name: Deploy CockroachDB systemd unit
@@ -339,7 +350,7 @@
     - name: Wait for CockroachDB to accept connections (health check)
       ansible.builtin.shell: |
         set -o pipefail
-        {{ crdb_bin_path }} node status --certs-dir={{ crdb_certs_dir }} --host={{ crdb_advertise_host }} 2>&1 | head -n 20
+        {{ crdb_bin_path }} node status {{ crdb_auth_flag }} --host={{ crdb_advertise_host }} 2>&1 | head -n 20
       register: _crdb_status
       until: >-
         _crdb_status.rc == 0 or
@@ -353,14 +364,14 @@
 
     - name: Initialize CockroachDB cluster
       ansible.builtin.shell: |
-        {{ crdb_bin_path }} init --certs-dir={{ crdb_certs_dir }} --host={{ crdb_advertise_host }} 2>&1
+        {{ crdb_bin_path }} init {{ crdb_auth_flag }} --host={{ crdb_advertise_host }} 2>&1
       register: _crdb_init
       changed_when: "'Cluster successfully initialized' in _crdb_init.stdout"
       failed_when: false
 
     - name: Verify cluster initialized (node status)
       ansible.builtin.shell: |
-        {{ crdb_bin_path }} node status --certs-dir={{ crdb_certs_dir }} --host={{ crdb_advertise_host }} 2>&1
+        {{ crdb_bin_path }} node status {{ crdb_auth_flag }} --host={{ crdb_advertise_host }} 2>&1
       register: _crdb_node_status
       until: _crdb_node_status.rc == 0
       retries: 10
@@ -377,11 +388,11 @@
     - name: Create dbadmin user with ADMIN grant
       ansible.builtin.shell: |
         {{ crdb_bin_path }} sql \
-          --certs-dir={{ crdb_certs_dir }} \
+          {{ crdb_auth_flag }} \
           --host={{ crdb_advertise_host }} \
-          --execute="CREATE USER IF NOT EXISTS {{ crdb_db_admin_user }} WITH PASSWORD '{{ crdb_db_admin_password }}'; \
-                     GRANT ADMIN TO {{ crdb_db_admin_user }}; \
-                     ALTER USER {{ crdb_db_admin_user }} WITH PASSWORD '{{ crdb_db_admin_password }}';"
+          --execute="CREATE USER IF NOT EXISTS {{ crdb_db_admin_user }}{% if not (crdb_insecure | default(false) | bool) %} WITH PASSWORD '{{ crdb_db_admin_password }}'{% endif %}; \
+                     GRANT ADMIN TO {{ crdb_db_admin_user }};{% if not (crdb_insecure | default(false) | bool) %} \
+                     ALTER USER {{ crdb_db_admin_user }} WITH PASSWORD '{{ crdb_db_admin_password }}';{% endif %}"
         echo "exit:$?"
       args:
         executable: /bin/bash
@@ -392,20 +403,20 @@
     - name: Verify dbadmin user exists
       ansible.builtin.shell: |
         {{ crdb_bin_path }} sql \
-          --certs-dir={{ crdb_certs_dir }} \
+          {{ crdb_auth_flag }} \
           --host={{ crdb_advertise_host }} \
           --execute="SELECT user_name FROM system.users WHERE user_name='{{ crdb_db_admin_user }}';" 2>&1
       register: _crdb_verify_user
       changed_when: false
       failed_when: false
 
-    - name: Fix replication factor for zones CockroachDB won't satisfy on 3 nodes
+    - name: Fix replication factor and leaseholder preference for zones
       # noqa: run-once[task]
       ansible.builtin.shell: >
         cockroach sql {{ crdb_auth_flag }} --host=localhost:{{ crdb_sql_port }}
         -e "{{ item }}"
       loop:
-        - "ALTER RANGE default CONFIGURE ZONE USING num_replicas = 3;"
+        - "ALTER RANGE default CONFIGURE ZONE USING num_replicas = 3, lease_preferences = '[[+region={{ crdb_leaseholder_region | default('southeastasia') }}]]';"
         - "ALTER RANGE meta CONFIGURE ZONE USING num_replicas = 3;"
         - "ALTER RANGE liveness CONFIGURE ZONE USING num_replicas = 3;"
         - "ALTER RANGE system CONFIGURE ZONE USING num_replicas = 3;"

@@ -1,0 +1,215 @@
+---
+# Pre-workload network baseline (ping RTT/jitter + iperf3 TCP/UDP) across CockroachDB nodes
+
+- name: Prepare nodes and resolve active replication IPs
+  hosts: crdb_main:crdb_join
+  become: true
+  vars:
+    telemetry_mode: direct
+    telemetry_scenario: direct
+    telemetry_wg_interface: wg0
+    iperf3_port: 5201
+    ping_count: 100
+    iperf3_tcp_duration: 30
+    iperf3_tcp_parallel: 4
+    iperf3_udp_duration: 15
+    iperf3_udp_bandwidth: "100M"
+
+  tasks:
+    - name: Install network telemetry packages
+      ansible.builtin.apt:
+        name:
+          - iperf3
+          - iputils-ping
+          - jq
+          - sysstat
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Detect WireGuard IP (wireguard mode)
+      ansible.builtin.shell: |
+        set -o pipefail
+        ip -4 addr show {{ telemetry_wg_interface }} 2>/dev/null | grep -oP '(?<=inet\s)\d+(\.\d+){3}' | head -n1
+      args:
+        executable: /bin/bash
+      register: _tel_wg_ip
+      changed_when: false
+      failed_when: false
+      when: telemetry_mode == "wireguard"
+
+    - name: Set telemetry_ip fact
+      ansible.builtin.set_fact:
+        telemetry_ip: >-
+          {{ (_tel_wg_ip.stdout | trim)
+             if (telemetry_mode == 'wireguard' and _tel_wg_ip.stdout is defined and (_tel_wg_ip.stdout | trim | length > 0))
+             else (public_ip if (public_ip is defined and public_ip | length > 0)
+                   else (ansible_host if (ansible_host is defined and ansible_host | length > 0)
+                         else ansible_default_ipv4.address)) }}
+
+- name: Start iperf3 server on replica nodes
+  hosts: crdb_join
+  become: true
+  vars:
+    iperf3_port: 5201
+
+  tasks:
+    - name: Stop any existing iperf3 daemon
+      ansible.builtin.shell: pkill -x iperf3 || true
+      changed_when: false
+      failed_when: false
+
+    - name: Start iperf3 server daemon
+      ansible.builtin.shell: iperf3 -s -D -p {{ iperf3_port }}
+      changed_when: true
+
+- name: Run ping and iperf3 baseline from primary node
+  hosts: crdb_main
+  become: true
+  vars:
+    telemetry_scenario: direct
+    iperf3_port: 5201
+    ping_count: 100
+    iperf3_tcp_duration: 30
+    iperf3_tcp_parallel: 4
+    iperf3_udp_duration: 15
+    iperf3_udp_bandwidth: "100M"
+
+  tasks:
+    - name: Clean and recreate /tmp/telemetry/net-baseline
+      ansible.builtin.file:
+        path: /tmp/telemetry/net-baseline
+        state: "{{ item }}"
+        mode: "0755"
+      loop:
+        - absent
+        - directory
+
+    - name: Run ping RTT/jitter test to each peer
+      ansible.builtin.shell: |
+        ping -c {{ ping_count }} -i 0.2 {{ hostvars[item].telemetry_ip }} > /tmp/telemetry/net-baseline/ping-{{ item }}.log 2>&1
+      loop: "{{ groups['crdb_join'] }}"
+      failed_when: false
+      changed_when: true
+
+    - name: Run iperf3 TCP throughput test to each peer
+      ansible.builtin.shell: |
+        iperf3 -c {{ hostvars[item].telemetry_ip }} -p {{ iperf3_port }} -t {{ iperf3_tcp_duration }} -P {{ iperf3_tcp_parallel }} -J > /tmp/telemetry/net-baseline/iperf3-tcp-{{ item }}.json 2>&1
+      loop: "{{ groups['crdb_join'] }}"
+      failed_when: false
+      changed_when: true
+
+    - name: Run iperf3 UDP jitter/loss test to each peer
+      ansible.builtin.shell: |
+        iperf3 -c {{ hostvars[item].telemetry_ip }} -p {{ iperf3_port }} -u -b {{ iperf3_udp_bandwidth }} -t {{ iperf3_udp_duration }} -J > /tmp/telemetry/net-baseline/iperf3-udp-{{ item }}.json 2>&1
+      loop: "{{ groups['crdb_join'] }}"
+      failed_when: false
+      changed_when: true
+
+    - name: Parse network baseline results into net-baseline.csv
+      ansible.builtin.shell: |
+        python3 - <<'PY'
+        import csv, json, os, re
+
+        out_dir = "/tmp/telemetry/net-baseline"
+        scenario = "{{ telemetry_scenario }}"
+        source = "{{ inventory_hostname }}"
+        peers = [
+        {% for p in groups['crdb_join'] %}
+          ("{{ p }}", "{{ hostvars[p].telemetry_ip }}"),
+        {% endfor %}
+        ]
+
+        rows = []
+        for peer, target_ip in peers:
+            p_min = p_avg = p_max = p_mdev = p_loss = ""
+            ping_path = os.path.join(out_dir, f"ping-{peer}.log")
+            if os.path.isfile(ping_path):
+                with open(ping_path) as f:
+                    txt = f.read()
+                m_loss = re.search(r'(\d+(?:\.\d+)?)%\s+packet loss', txt)
+                if m_loss:
+                    p_loss = m_loss.group(1)
+                m_rtt = re.search(r'rtt\s+min/avg/max/mdev\s*=\s*([\d.]+)/([\d.]+)/([\d.]+)/([\d.]+)', txt)
+                if m_rtt:
+                    p_min, p_avg, p_max, p_mdev = m_rtt.groups()
+
+            tcp_mbps = tcp_retx = tcp_hcpu = tcp_rcpu = ""
+            tcp_path = os.path.join(out_dir, f"iperf3-tcp-{peer}.json")
+            if os.path.isfile(tcp_path):
+                try:
+                    with open(tcp_path) as f:
+                        d = json.load(f)
+                    end = d.get("end", {})
+                    sum_sent = end.get("sum_sent", {})
+                    sum_recv = end.get("sum_received", {})
+                    bps = sum_recv.get("bits_per_second") or sum_sent.get("bits_per_second")
+                    if bps is not None:
+                        tcp_mbps = f"{bps / 1e6:.2f}"
+                    if "retransmits" in sum_sent:
+                        tcp_retx = str(sum_sent["retransmits"])
+                    cpu = end.get("cpu_utilization_percent", {})
+                    if "host_total" in cpu:
+                        tcp_hcpu = f"{cpu['host_total']:.2f}"
+                    if "remote_total" in cpu:
+                        tcp_rcpu = f"{cpu['remote_total']:.2f}"
+                except Exception:
+                    pass
+
+            udp_mbps = udp_jitter = udp_loss = ""
+            udp_path = os.path.join(out_dir, f"iperf3-udp-{peer}.json")
+            if os.path.isfile(udp_path):
+                try:
+                    with open(udp_path) as f:
+                        d = json.load(f)
+                    end = d.get("end", {})
+                    s = end.get("sum", {})
+                    if "bits_per_second" in s:
+                        udp_mbps = f"{s['bits_per_second'] / 1e6:.2f}"
+                    if "jitter_ms" in s:
+                        udp_jitter = f"{s['jitter_ms']:.4f}"
+                    if "lost_percent" in s:
+                        udp_loss = f"{s['lost_percent']:.2f}"
+                except Exception:
+                    pass
+
+            rows.append([
+                scenario, source, peer, target_ip,
+                p_min, p_avg, p_max, p_mdev, p_loss,
+                tcp_mbps, tcp_retx, tcp_hcpu, tcp_rcpu,
+                udp_mbps, udp_jitter, udp_loss,
+            ])
+
+        csv_path = os.path.join(out_dir, "net-baseline.csv")
+        with open(csv_path, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow([
+                "scenario", "source", "target", "target_ip",
+                "ping_min_ms", "ping_avg_ms", "ping_max_ms", "ping_mdev_ms", "ping_loss_pct",
+                "tcp_mbps", "tcp_retransmits", "tcp_host_cpu_pct", "tcp_remote_cpu_pct",
+                "udp_mbps", "udp_jitter_ms", "udp_lost_pct",
+            ])
+            w.writerows(rows)
+        PY
+      changed_when: true
+
+    - name: Archive net-baseline directory
+      ansible.builtin.shell: |
+        tar -czf /tmp/telemetry/net-baseline.tar.gz -C /tmp/telemetry/net-baseline .
+      changed_when: true
+
+    - name: Fetch net-baseline archive to controller
+      ansible.builtin.fetch:
+        src: /tmp/telemetry/net-baseline.tar.gz
+        dest: "{{ playbook_dir }}/../tmp/net-baseline-{{ telemetry_scenario }}.tar.gz"
+        flat: true
+
+- name: Stop iperf3 server on replica nodes
+  hosts: crdb_join
+  become: true
+
+  tasks:
+    - name: Stop iperf3 daemon
+      ansible.builtin.shell: pkill -x iperf3 || true
+      changed_when: false
+      failed_when: false

@@ -16,12 +16,14 @@ driver_target_host: ""               # e.g. "4.193.214.79" or "10.10.0.1"
 driver_sql_port: 26257
 driver_http_port: 8080
 
-# ── TLS (always on) ───────────────────────────────────────────────────────
+# ── TLS / Insecure ────────────────────────────────────────────────────────
+# Set driver_insecure: true to match crdb_insecure: true (no mTLS).
+driver_insecure: true
 # Driver reuses cluster CA + client certs. Certs are fetched from crdb_main
 # via Ansible and placed here. Must be readable by ansible_user.
 driver_certs_dir: /home/evan/cockroach-certs
 # Authentication flag for cockroach CLI commands
-crdb_auth_flag: "--certs-dir={{ driver_certs_dir }}"
+crdb_auth_flag: "{{ '--insecure' if (driver_insecure | default(false) | bool) else '--certs-dir=' + driver_certs_dir }}"
 crdb_sql_port: "{{ driver_sql_port }}"
 tpcc_warehouses: "{{ driver_tpcc_warehouses }}"
 crdb_host: "{{ driver_target_host }}"
@@ -34,11 +36,13 @@ driver_db_password: dbadmin
 
 # ── TPCC workload ─────────────────────────────────────────────────────────
 # Built-in cockroach workload. Pre-loaded in setup.yml, run in benchmark.yml.
-driver_tpcc_warehouses: 4
+driver_tpcc_warehouses: 10
 driver_tpcc_concurrency: 50
 # Best-practice duration: 10m (TPC-C steady-state). Override e.g. 5m/30m.
-driver_tpcc_duration: "1m"
+driver_tpcc_duration: "10m"
 driver_tpcc_tolerate_errors: true
+driver_tpcc_wait: false
+driver_leaseholder_region: "southeastasia"
 # ── TPCC load tuning (fastest INSERT, 10% → 100% speedup) ─────────────────
 # Max out driver ↔ cluster parallelism. Defaults:
 #   workers = warehouses * 10 (cockroach default) → 10 wh=100 workers, 100 wh=1000 workers

@@ -78,6 +78,10 @@
     - vars/cockroach.yml
 
   tasks:
+    - name: End play early when running in insecure mode
+      ansible.builtin.meta: end_play
+      when: crdb_insecure | default(false) | bool
+
     - name: Check CA key exists (must have run create-cluster.yml first)
       ansible.builtin.stat:
         path: "{{ crdb_ca_dir }}/ca.key"
@@ -391,6 +395,7 @@
         mode: "0644"
         owner: "{{ crdb_user }}"
         group: "{{ crdb_group }}"
+      when: not (crdb_insecure | default(false) | bool)
 
     - name: Copy node certificate from controller
       ansible.builtin.copy:
@@ -399,6 +404,7 @@
         mode: "0644"
         owner: "{{ crdb_user }}"
         group: "{{ crdb_group }}"
+      when: not (crdb_insecure | default(false) | bool)
 
     - name: Copy node key from controller
       ansible.builtin.copy:
@@ -407,6 +413,7 @@
         mode: "0600"
         owner: "{{ crdb_user }}"
         group: "{{ crdb_group }}"
+      when: not (crdb_insecure | default(false) | bool)
 
     - name: Copy client.root certificate from controller (if present — enables passwordless root)
       ansible.builtin.copy:
@@ -415,6 +422,7 @@
         mode: "0644"
         owner: "{{ crdb_user }}"
         group: "{{ crdb_group }}"
+      when: not (crdb_insecure | default(false) | bool)
       failed_when: false
 
     - name: Copy client.root key from controller (if present)
@@ -424,6 +432,7 @@
         mode: "0600"
         owner: "{{ crdb_user }}"
         group: "{{ crdb_group }}"
+      when: not (crdb_insecure | default(false) | bool)
       failed_when: false
 
     - name: Verify required certificates are present
@@ -434,6 +443,7 @@
         - node.crt
         - node.key
       register: _crdb_cert_check
+      when: not (crdb_insecure | default(false) | bool)
 
     - name: Fail if any certificate is missing
       ansible.builtin.fail:
@@ -441,7 +451,9 @@
       loop: "{{ _crdb_cert_check.results }}"
       loop_control:
         label: "{{ item.item }}"
-      when: not item.stat.exists
+      when:
+        - not (crdb_insecure | default(false) | bool)
+        - not item.stat.exists
 
     - name: Secure certs directory permissions
       ansible.builtin.shell: |
@@ -453,6 +465,7 @@
         chmod 0600 {{ crdb_certs_dir }}/client.root.key 2>/dev/null || true
       args:
         executable: /bin/bash
+      when: not (crdb_insecure | default(false) | bool)
       changed_when: true
 
     - name: Deploy CockroachDB systemd unit (join mode)
@@ -483,10 +496,10 @@
 
     - name: Verify node joined (node status via bootstrap)
       ansible.builtin.shell: |
-        timeout 15 {{ crdb_bin_path }} node status --certs-dir={{ crdb_certs_dir }} --host={{ crdb_join_target }} 2>&1 || \
-        timeout 15 {{ crdb_bin_path }} node status --certs-dir={{ crdb_certs_dir }} --host={{ crdb_advertise_host }} 2>&1 || \
-        COCKROACH_PASSWORD='{{ crdb_db_admin_password }}' timeout 15 {{ crdb_bin_path }} sql --certs-dir={{ crdb_certs_dir }} --host={{ crdb_join_target }} --user={{ crdb_db_admin_user }} --execute="SELECT count(*) FROM crdb_internal.gossip_nodes;" 2>&1 || \
-        COCKROACH_PASSWORD='{{ crdb_db_admin_password }}' timeout 15 {{ crdb_bin_path }} sql --certs-dir={{ crdb_certs_dir }} --host={{ crdb_advertise_host }} --user={{ crdb_db_admin_user }} --execute="SELECT count(*) FROM crdb_internal.gossip_nodes;" 2>&1
+        timeout 15 {{ crdb_bin_path }} node status {{ crdb_auth_flag }} --host={{ crdb_join_target }} 2>&1 || \
+        timeout 15 {{ crdb_bin_path }} node status {{ crdb_auth_flag }} --host={{ crdb_advertise_host }} 2>&1 || \
+        COCKROACH_PASSWORD='{{ crdb_db_admin_password }}' timeout 15 {{ crdb_bin_path }} sql {{ crdb_auth_flag }} --host={{ crdb_join_target }} --user={{ 'root' if (crdb_insecure | default(false) | bool) else crdb_db_admin_user }} --execute="SELECT count(*) FROM crdb_internal.gossip_nodes;" 2>&1 || \
+        COCKROACH_PASSWORD='{{ crdb_db_admin_password }}' timeout 15 {{ crdb_bin_path }} sql {{ crdb_auth_flag }} --host={{ crdb_advertise_host }} --user={{ 'root' if (crdb_insecure | default(false) | bool) else crdb_db_admin_user }} --execute="SELECT count(*) FROM crdb_internal.gossip_nodes;" 2>&1
       register: _crdb_join_status
       until: _crdb_join_status.rc == 0 and ((_crdb_join_status.stdout is search(crdb_advertise_host)) or (_crdb_join_status.stdout is search(inventory_hostname)) or (_crdb_join_status.stdout is search('count')) or (_crdb_join_status.stdout is search('true')))
       retries: 15

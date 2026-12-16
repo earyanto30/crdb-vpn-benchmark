@@ -20,6 +20,14 @@
         driver_resolved_target: "{{ driver_target_host }}"
       when: driver_target_host is defined and driver_target_host | length > 0
 
+    - name: Set SQL user and TPC-C URI base
+      ansible.builtin.set_fact:
+        _driver_sql_user: "{{ 'root' if (driver_insecure | default(false) | bool) else driver_db_user }}"
+        _tpcc_uri_base: >-
+          {{ 'postgres://root@' + driver_resolved_target + ':' + (driver_sql_port | string) + '/tpcc?sslmode=disable'
+             if (driver_insecure | default(false) | bool)
+             else 'postgres://' + driver_db_user + ':' + driver_db_password + '@' + driver_resolved_target + ':' + (driver_sql_port | string) + '/tpcc?sslmode=require&sslrootcert=' + driver_certs_dir + '/ca.crt' }}
+
   tasks:
     - name: Ensure results directory exists
       ansible.builtin.file:
@@ -48,7 +56,7 @@
     - name: Tune cluster for fast ingest (bulk I/O) before load
       ansible.builtin.shell: |
         COCKROACH_PASSWORD='{{ driver_db_password }}' {{ driver_bin_path }} sql \
-          --certs-dir={{ driver_certs_dir }} --host={{ driver_resolved_target }}:{{ driver_sql_port }} --user={{ driver_db_user }} \
+          {{ crdb_auth_flag }} --host={{ driver_resolved_target }}:{{ driver_sql_port }} --user={{ _driver_sql_user }} \
           --execute="SET CLUSTER SETTING bulkio.backup.proxy_file_writes.enabled = off; SET CLUSTER SETTING kv.bulk_io_write.max_rate = '2GiB'; SET CLUSTER SETTING kv.bulk_io_write.concurrent_addsstable_requests = 64;" 2>&1 | tail -n 5
       args:
         executable: /bin/bash
@@ -66,28 +74,44 @@
           --warehouses={{ driver_tpcc_warehouses }} \
           --init-conns={{ driver_tpcc_init_conns | default(64) }} \
           $_workers_arg $_max_rate_arg {{ driver_tpcc_extra_args }} \
-          "postgres://{{ driver_db_user }}:{{ driver_db_password }}@{{ driver_resolved_target }}:{{ driver_sql_port }}/tpcc?sslmode=require&sslrootcert={{ driver_certs_dir }}/ca.crt" 2>&1 | tee {{ driver_results_dir }}/tpcc-load.log
+          "{{ _tpcc_uri_base }}" 2>&1 | tee {{ driver_results_dir }}/tpcc-load.log
       args:
         executable: /bin/bash
       register: _tpcc_load
       changed_when: "'init completed' in _tpcc_load.stdout or 'Load finished' in _tpcc_load.stdout or _tpcc_load.rc == 0"
       failed_when: false
 
-    - name: Set short GC TTL
+    - name: Configure TPCC zone (GC TTL + leaseholder pinning)
       ansible.builtin.shell: |
         COCKROACH_PASSWORD='{{ driver_db_password }}' timeout 30 {{ driver_bin_path }} sql \
-          --certs-dir={{ driver_certs_dir }} \
+          {{ crdb_auth_flag }} \
           --host={{ driver_resolved_target }}:{{ driver_sql_port }} \
-          --user={{ driver_db_user }} \
-          --execute="ALTER DATABASE tpcc CONFIGURE ZONE USING gc.ttlseconds = 600;"
+          --user={{ _driver_sql_user }} \
+          --execute="ALTER DATABASE tpcc CONFIGURE ZONE USING gc.ttlseconds = 600, num_replicas = 3, lease_preferences = '[[+region={{ driver_leaseholder_region | default('southeastasia') }}]]';"
       args:
         executable: /bin/bash
       changed_when: true
 
+    - name: Wait for TPCC leaseholders to converge to {{ driver_leaseholder_region | default('southeastasia') }}
+      ansible.builtin.shell: |
+        COCKROACH_PASSWORD='{{ driver_db_password }}' timeout 15 {{ driver_bin_path }} sql \
+          {{ crdb_auth_flag }} \
+          --host={{ driver_resolved_target }}:{{ driver_sql_port }} \
+          --user={{ _driver_sql_user }} \
+          --format=tsv --execute="SELECT count(*) FROM crdb_internal.ranges WHERE database_name = 'tpcc' AND lease_holder NOT IN (SELECT node_id FROM crdb_internal.gossip_nodes WHERE locality LIKE '%region={{ driver_leaseholder_region | default('southeastasia') }}%');" 2>/dev/null | tail -n1 | tr -d ' \r'
+      args:
+        executable: /bin/bash
+      register: _lease_check
+      until: _lease_check.stdout | trim == '0'
+      retries: 12
+      delay: 5
+      changed_when: false
+      failed_when: false
+
     - name: Restore cluster bulk settings after load
       ansible.builtin.shell: |
         COCKROACH_PASSWORD='{{ driver_db_password }}' {{ driver_bin_path }} sql \
-          --certs-dir={{ driver_certs_dir }} --host={{ driver_resolved_target }}:{{ driver_sql_port }} --user={{ driver_db_user }} \
+          {{ crdb_auth_flag }} --host={{ driver_resolved_target }}:{{ driver_sql_port }} --user={{ _driver_sql_user }} \
           --execute="SET CLUSTER SETTING bulkio.backup.proxy_file_writes.enabled = default; SET CLUSTER SETTING kv.bulk_io_write.max_rate = default; SET CLUSTER SETTING kv.bulk_io_write.concurrent_addsstable_requests = default;" 2>&1 | tail -n 5
       args:
         executable: /bin/bash
@@ -97,9 +121,9 @@
     - name: Verify TPCC load succeeded
       ansible.builtin.shell: |
         COCKROACH_PASSWORD='{{ driver_db_password }}' timeout 30 {{ driver_bin_path }} sql \
-          --certs-dir={{ driver_certs_dir }} \
+          {{ crdb_auth_flag }} \
           --host={{ driver_resolved_target }}:{{ driver_sql_port }} \
-          --user={{ driver_db_user }} \
+          --user={{ _driver_sql_user }} \
           --execute="SELECT count(*) FROM tpcc.warehouse;" 2>&1 | tr -d ' \r' | grep -E '^[0-9]+$' | tail -n1
       args:
         executable: /bin/bash
@@ -112,10 +136,76 @@
         msg: "TPCC load failed — expected {{ driver_tpcc_warehouses }} warehouses, got {{ _tpcc_verify.stdout | default('?') }}. See {{ driver_results_dir }}/tpcc-load.log"
       when: _tpcc_verify.stdout | default('0') | trim | int != driver_tpcc_warehouses | int
 
+- name: Start live OS & context-switch telemetry on CockroachDB nodes
+  hosts: crdb_main:crdb_join
+  become: true
+
+  tasks:
+    - name: Ensure sysstat is installed
+      ansible.builtin.apt:
+        name: sysstat
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Clean and recreate /tmp/telemetry/run
+      ansible.builtin.file:
+        path: /tmp/telemetry/run
+        state: "{{ item }}"
+        mode: "0755"
+      loop:
+        - absent
+        - directory
+
+    - name: Capture /proc/net/dev before workload
+      ansible.builtin.shell: cat /proc/net/dev > /tmp/telemetry/run/netdev-before.txt
+      changed_when: true
+
+    - name: Start vmstat, mpstat, and pidstat background samplers
+      ansible.builtin.shell: |
+        rm -f /tmp/telemetry/run/pids
+        nohup vmstat -n 1 </dev/null >/tmp/telemetry/run/vmstat.log 2>&1 &
+        echo $! >> /tmp/telemetry/run/pids
+        nohup mpstat -P ALL 1 </dev/null >/tmp/telemetry/run/mpstat.log 2>&1 &
+        echo $! >> /tmp/telemetry/run/pids
+        nohup pidstat -u -w -C "cockroach|wireguard-go|wg-crypt" 1 </dev/null >/tmp/telemetry/run/pidstat.log 2>&1 &
+        echo $! >> /tmp/telemetry/run/pids
+      args:
+        executable: /bin/bash
+      changed_when: true
+
+- name: Execute TPC-C benchmark and collect driver CSVs
+  hosts: workload_driver
+  become: true
+  vars_files:
+    - vars/driver.yml
+
+  pre_tasks:
+    - name: Resolve target host
+      ansible.builtin.set_fact:
+        driver_resolved_target: >-
+          {{ driver_target_host if driver_target_host is defined and driver_target_host | length > 0
+             else hostvars[groups['crdb_main'][0]]['ansible_host'] | default(hostvars[groups['crdb_main'][0]]['public_ip']) }}
+      when: driver_target_host is not defined or driver_target_host | length == 0
+
+    - name: Set target fact when override provided
+      ansible.builtin.set_fact:
+        driver_resolved_target: "{{ driver_target_host }}"
+      when: driver_target_host is defined and driver_target_host | length > 0
+
+    - name: Set SQL user and TPC-C URI base
+      ansible.builtin.set_fact:
+        _driver_sql_user: "{{ 'root' if (driver_insecure | default(false) | bool) else driver_db_user }}"
+        _tpcc_uri_base: >-
+          {{ 'postgres://root@' + driver_resolved_target + ':' + (driver_sql_port | string) + '/tpcc?sslmode=disable'
+             if (driver_insecure | default(false) | bool)
+             else 'postgres://' + driver_db_user + ':' + driver_db_password + '@' + driver_resolved_target + ':' + (driver_sql_port | string) + '/tpcc?sslmode=require&sslrootcert=' + driver_certs_dir + '/ca.crt' }}
+
+  tasks:
     - name: Build workload URI and file names (single timestamp for log+hist)
       ansible.builtin.set_fact:
         _bench_ts: "{{ lookup('pipe', 'date -u +%Y%m%dT%H%M%SZ') }}"
-        _tpcc_uri: "postgres://{{ driver_db_user }}:{{ driver_db_password }}@{{ driver_resolved_target }}:{{ driver_sql_port }}/tpcc?sslmode=require&sslrootcert={{ driver_certs_dir }}/ca.crt"
+        _tpcc_uri: "{{ _tpcc_uri_base }}"
       # Use cached timestamp so hist and log share same name (avoid 1s drift from double lookup)
     - name: Set log/hist paths from timestamp
       ansible.builtin.set_fact:
@@ -131,6 +221,7 @@
           --warehouses={{ driver_tpcc_warehouses }} \
           --concurrency={{ driver_tpcc_concurrency }} \
           --duration={{ driver_tpcc_duration }} \
+          --wait={{ 'true' if (driver_tpcc_wait | default(false) | bool) else 'false' }} \
           {{ '--tolerate-errors' if driver_tpcc_tolerate_errors | bool else '' }} \
           --histograms={{ _tpcc_hist }} \
           {{ driver_tpcc_extra_args }} \
@@ -179,8 +270,13 @@
             p99="$(echo "$line" | awk '{print $8}')"
             pMax="$(echo "$line" | awk '{print $9}')"
           fi
-          ops_total=""; errors=""
-          summary_line="$(grep -E '^[[:space:]]+[0-9]+\.[0-9]s[[:space:]]+[0-9]+[[:space:]]+[0-9]+' "$log" 2>/dev/null | tail -n 5 | grep -v "tpmC" | tail -n 1 || true)"
+          summary_line="$(awk '/__result$/{getline; print; exit}' "$log" 2>/dev/null || true)"
+          if [ -n "$summary_line" ]; then
+            errors="$(echo "$summary_line" | awk '{print $2}')"
+            ops_total="$(echo "$summary_line" | awk '{print $3}')"
+          else
+            errors=""; ops_total=""
+          fi
           ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' "$ts" "cockroach" "{{ driver_resolved_target }}" "{{ driver_sql_port }}" "{{ driver_tpcc_warehouses }}" "{{ driver_tpcc_concurrency }}" "{{ driver_tpcc_duration }}" "$tpmC" "$efc" "$avg" "$p50" "$p90" "$p95" "$p99" "$pMax" "$ops_total" "$errors" "$log" "$hist" "{{ _tpcc_run.rc }}" >> "$csv"
         executable: /bin/bash
@@ -229,12 +325,208 @@
         flat: true
       failed_when: false
 
+- name: Stop live OS telemetry and collect summaries
+  hosts: crdb_main:crdb_join
+  become: true
+
+  tasks:
+    - name: Stop background telemetry samplers
+      ansible.builtin.shell: |
+        if [ -f /tmp/telemetry/run/pids ]; then
+          while read -r pid; do
+            kill "$pid" 2>/dev/null || true
+          done < /tmp/telemetry/run/pids
+        fi
+        pkill -x vmstat 2>/dev/null || true
+        pkill -x mpstat 2>/dev/null || true
+        pkill -x pidstat 2>/dev/null || true
+      args:
+        executable: /bin/bash
+      changed_when: true
+      failed_when: false
+
+    - name: Capture /proc/net/dev after workload
+      ansible.builtin.shell: cat /proc/net/dev > /tmp/telemetry/run/netdev-after.txt
+      changed_when: true
+      failed_when: false
+
+    - name: Parse telemetry logs into telemetry-summary.csv
+      ansible.builtin.shell: |
+        python3 - <<'PY'
+        import csv, os, statistics
+
+        run_dir = "/tmp/telemetry/run"
+        node = "{{ inventory_hostname }}"
+        location = "{{ location | default('unknown') }}"
+
+        def mean_or_empty(vals):
+            return f"{statistics.mean(vals):.2f}" if vals else ""
+
+        def max_or_empty(vals):
+            return f"{max(vals):.2f}" if vals else ""
+
+        # 1. vmstat
+        vm_cs, vm_in = [], []
+        vm_path = os.path.join(run_dir, "vmstat.log")
+        if os.path.isfile(vm_path):
+            in_idx = cs_idx = None
+            with open(vm_path) as f:
+                for line in f:
+                    parts = line.split()
+                    if not parts:
+                        continue
+                    if "cs" in parts and "in" in parts:
+                        in_idx = parts.index("in")
+                        cs_idx = parts.index("cs")
+                        continue
+                    if in_idx is not None and parts[0].isdigit() and len(parts) > max(in_idx, cs_idx):
+                        try:
+                            vm_in.append(float(parts[in_idx]))
+                            vm_cs.append(float(parts[cs_idx]))
+                        except ValueError:
+                            pass
+
+        # 2. mpstat (all CPUs)
+        mp_usr, mp_sys, mp_soft, mp_idle = [], [], [], []
+        mp_path = os.path.join(run_dir, "mpstat.log")
+        if os.path.isfile(mp_path):
+            cols = {}
+            with open(mp_path) as f:
+                for line in f:
+                    parts = line.split()
+                    if not parts or parts[0].startswith("Average:"):
+                        continue
+                    if "CPU" in parts and "%usr" in parts:
+                        cols = {k: parts.index(k) for k in ["CPU", "%usr", "%sys", "%soft", "%idle"] if k in parts}
+                        continue
+                    if cols and "CPU" in cols and len(parts) > max(cols.values()) and parts[cols["CPU"]] == "all":
+                        try:
+                            mp_usr.append(float(parts[cols["%usr"]]))
+                            mp_sys.append(float(parts[cols["%sys"]]))
+                            mp_soft.append(float(parts[cols["%soft"]]))
+                            mp_idle.append(float(parts[cols["%idle"]]))
+                        except ValueError:
+                            pass
+
+        # 3. pidstat
+        crdb_cpu, crdb_cs, crdb_nvcs = [], [], []
+        wgg_cpu, wgg_cs, wgg_nvcs = [], [], []
+        pid_path = os.path.join(run_dir, "pidstat.log")
+        if os.path.isfile(pid_path):
+            cols = {}
+            with open(pid_path) as f:
+                for line in f:
+                    parts = line.split()
+                    if not parts or parts[0].startswith("Average:"):
+                        continue
+                    if "Command" in parts and "%CPU" in parts:
+                        cols = {k: parts.index(k) for k in ["%CPU", "cswch/s", "nvcswch/s", "Command"] if k in parts}
+                        continue
+                    if cols and "Command" in cols and len(parts) > max(cols.values()):
+                        cmd = parts[cols["Command"]]
+                        try:
+                            cpu = float(parts[cols["%CPU"]]) if "%CPU" in cols else None
+                            cs = float(parts[cols["cswch/s"]]) if "cswch/s" in cols else None
+                            nvcs = float(parts[cols["nvcswch/s"]]) if "nvcswch/s" in cols else None
+                            if "cockroach" in cmd:
+                                if cpu is not None: crdb_cpu.append(cpu)
+                                if cs is not None: crdb_cs.append(cs)
+                                if nvcs is not None: crdb_nvcs.append(nvcs)
+                            elif "wireguard-go" in cmd:
+                                if cpu is not None: wgg_cpu.append(cpu)
+                                if cs is not None: wgg_cs.append(cs)
+                                if nvcs is not None: wgg_nvcs.append(nvcs)
+                        except ValueError:
+                            pass
+
+        # 4. /proc/net/dev delta
+        def parse_netdev(path):
+            res = {}
+            if not os.path.isfile(path):
+                return res
+            with open(path) as f:
+                for line in f:
+                    if ":" not in line:
+                        continue
+                    iface, rest = line.split(":", 1)
+                    vals = rest.split()
+                    if len(vals) >= 9:
+                        res[iface.strip()] = (int(vals[0]), int(vals[8]))
+            return res
+
+        before = parse_netdev(os.path.join(run_dir, "netdev-before.txt"))
+        after = parse_netdev(os.path.join(run_dir, "netdev-after.txt"))
+        def delta(iface):
+            if iface in before and iface in after:
+                return str(after[iface][0] - before[iface][0]), str(after[iface][1] - before[iface][1])
+            return "0", "0"
+
+        eth0_rx, eth0_tx = delta("eth0")
+        wg0_rx, wg0_tx = delta("wg0")
+
+        with open(os.path.join(run_dir, "telemetry-summary.csv"), "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow([
+                "node", "location",
+                "vmstat_cs_avg", "vmstat_cs_max", "vmstat_in_avg",
+                "mpstat_usr_avg", "mpstat_sys_avg", "mpstat_soft_avg", "mpstat_idle_avg",
+                "crdb_cpu_avg", "crdb_cswch_avg", "crdb_nvcswch_avg",
+                "wgg_cpu_avg", "wgg_cswch_avg", "wgg_nvcswch_avg",
+                "eth0_rx_bytes", "eth0_tx_bytes", "wg0_rx_bytes", "wg0_tx_bytes",
+            ])
+            w.writerow([
+                node, location,
+                mean_or_empty(vm_cs), max_or_empty(vm_cs), mean_or_empty(vm_in),
+                mean_or_empty(mp_usr), mean_or_empty(mp_sys), mean_or_empty(mp_soft), mean_or_empty(mp_idle),
+                mean_or_empty(crdb_cpu), mean_or_empty(crdb_cs), mean_or_empty(crdb_nvcs),
+                mean_or_empty(wgg_cpu), mean_or_empty(wgg_cs), mean_or_empty(wgg_nvcs),
+                eth0_rx, eth0_tx, wg0_rx, wg0_tx,
+            ])
+        PY
+      changed_when: true
+
+    - name: Archive telemetry directory
+      ansible.builtin.shell: |
+        tar -czf /tmp/telemetry/telemetry-{{ inventory_hostname }}.tar.gz -C /tmp/telemetry/run .
+      changed_when: true
+
+    - name: Fetch telemetry archive to controller
+      ansible.builtin.fetch:
+        src: /tmp/telemetry/telemetry-{{ inventory_hostname }}.tar.gz
+        dest: "{{ playbook_dir }}/../tmp/telemetry-{{ inventory_hostname }}.tar.gz"
+        flat: true
+      failed_when: false
+
+- name: Clean up TPCC database after benchmark run
+  hosts: workload_driver
+  become: true
+  vars_files:
+    - vars/driver.yml
+
+  pre_tasks:
+    - name: Resolve target host
+      ansible.builtin.set_fact:
+        driver_resolved_target: >-
+          {{ driver_target_host if driver_target_host is defined and driver_target_host | length > 0
+             else hostvars[groups['crdb_main'][0]]['ansible_host'] | default(hostvars[groups['crdb_main'][0]]['public_ip']) }}
+      when: driver_target_host is not defined or driver_target_host | length == 0
+
+    - name: Set target fact when override provided
+      ansible.builtin.set_fact:
+        driver_resolved_target: "{{ driver_target_host }}"
+      when: driver_target_host is defined and driver_target_host | length > 0
+
+    - name: Set SQL user
+      ansible.builtin.set_fact:
+        _driver_sql_user: "{{ 'root' if (driver_insecure | default(false) | bool) else driver_db_user }}"
+
+  tasks:
     - name: Drop TPCC database after benchmark run
       ansible.builtin.shell: |
         COCKROACH_PASSWORD='{{ driver_db_password }}' timeout 60 {{ driver_bin_path }} sql \
-          --certs-dir={{ driver_certs_dir }} \
+          {{ crdb_auth_flag }} \
           --host={{ driver_resolved_target }}:{{ driver_sql_port }} \
-          --user={{ driver_db_user }} \
+          --user={{ _driver_sql_user }} \
           --execute="DROP DATABASE IF EXISTS tpcc CASCADE;"
       args:
         executable: /bin/bash

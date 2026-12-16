@@ -9,6 +9,10 @@
     - vars/driver.yml
 
   tasks:
+    - name: End play early when running in insecure mode
+      ansible.builtin.meta: end_play
+      when: driver_insecure | default(false) | bool
+
     - name: Check CA certificate exists on crdb_main
       ansible.builtin.stat:
         path: /var/lib/cockroach/certs/ca.crt
@@ -206,6 +210,7 @@
         owner: "{{ ansible_user | default('evan') }}"
         group: "{{ ansible_user | default('evan') }}"
         mode: "0700"
+      when: not (driver_insecure | default(false) | bool)
 
     - name: Install CA cert from controller
       ansible.builtin.copy:
@@ -214,6 +219,7 @@
         mode: "0644"
         owner: "{{ ansible_user | default('evan') }}"
         group: "{{ ansible_user | default('evan') }}"
+      when: not (driver_insecure | default(false) | bool)
 
     - name: Install client.root cert (if fetched)
       ansible.builtin.copy:
@@ -222,6 +228,7 @@
         mode: "0644"
         owner: "{{ ansible_user | default('evan') }}"
         group: "{{ ansible_user | default('evan') }}"
+      when: not (driver_insecure | default(false) | bool)
       failed_when: false
 
     - name: Install client.root key (if fetched)
@@ -231,6 +238,7 @@
         mode: "0600"
         owner: "{{ ansible_user | default('evan') }}"
         group: "{{ ansible_user | default('evan') }}"
+      when: not (driver_insecure | default(false) | bool)
       failed_when: false
 
     - name: Install client.dbadmin cert (if fetched)
@@ -240,6 +248,7 @@
         mode: "0644"
         owner: "{{ ansible_user | default('evan') }}"
         group: "{{ ansible_user | default('evan') }}"
+      when: not (driver_insecure | default(false) | bool)
       failed_when: false
 
     - name: Install client.dbadmin key (if fetched)
@@ -249,6 +258,7 @@
         mode: "0600"
         owner: "{{ ansible_user | default('evan') }}"
         group: "{{ ansible_user | default('evan') }}"
+      when: not (driver_insecure | default(false) | bool)
       failed_when: false
 
     - name: Ensure results directory
@@ -265,12 +275,12 @@
         port: "{{ driver_sql_port }}"
         timeout: 60
 
-    - name: Verify SQL connectivity (dbadmin/TLS)
+    - name: Verify SQL connectivity (dbadmin/TLS or insecure)
       ansible.builtin.shell: |
         timeout 15 {{ driver_bin_path }} sql \
-          --certs-dir={{ driver_certs_dir }} \
+          {{ crdb_auth_flag }} \
           --host={{ driver_resolved_target }}:{{ driver_sql_port }} \
-          --user={{ driver_db_user }} \
+          --user={{ 'root' if (driver_insecure | default(false) | bool) else driver_db_user }} \
           --execute="SELECT 1 AS ok;" 2>&1
       args:
         executable: /bin/bash
@@ -283,9 +293,9 @@
     - name: Fallback — verify via ca.crt-only URL (if client cert missing)
       ansible.builtin.shell: |
         timeout 15 {{ driver_bin_path }} sql \
-          --certs-dir={{ driver_certs_dir }} \
+          {{ crdb_auth_flag }} \
           --host={{ driver_resolved_target }} \
-          --user={{ driver_db_user }} \
+          --user={{ 'root' if (driver_insecure | default(false) | bool) else driver_db_user }} \
           --execute="SELECT 1;" 2>&1
       args:
         executable: /bin/bash

@@ -18,9 +18,10 @@ ExecStart={{ crdb_bin_path }} start \
     --listen-addr=0.0.0.0:{{ crdb_sql_port }} \
     --advertise-addr={{ crdb_advertise_addr }} \
     --http-addr={{ crdb_http_bind }}:{{ crdb_http_port }} \
+    --locality=region={{ location | default('unknown') }} \
     --join={{ crdb_join_target }} \
-    --certs-dir={{ crdb_certs_dir }}
-ExecStop={{ crdb_bin_path }} quit --certs-dir={{ crdb_certs_dir }} --host={{ crdb_advertise_addr }}
+    {{ '--insecure' if (crdb_insecure | default(false) | bool) else '--certs-dir=' + crdb_certs_dir }}
+ExecStop={{ crdb_bin_path }} quit {{ '--insecure' if (crdb_insecure | default(false) | bool) else '--certs-dir=' + crdb_certs_dir }} --host={{ crdb_advertise_addr }}
 Restart=always
 RestartSec=10
 TimeoutStopSec=60

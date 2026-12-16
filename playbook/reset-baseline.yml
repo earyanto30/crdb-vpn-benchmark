@@ -19,10 +19,14 @@
         - wireguard-go-wg0
         - wireguard-go
 
-    - name: Force kill any lingering CockroachDB or WireGuard processes
+    - name: Force kill any lingering CockroachDB, WireGuard, or telemetry processes
       ansible.builtin.shell: |
         pkill -9 -x cockroach || true
         pkill -9 -x wireguard-go || true
+        pkill -9 -x iperf3 || true
+        pkill -9 -x vmstat || true
+        pkill -9 -x mpstat || true
+        pkill -9 -x pidstat || true
       failed_when: false
       changed_when: false
 
@@ -65,6 +69,7 @@
         - /etc/wireguard
         - /var/log/cockroach
         - /tmp/crdb-certs
+        - /tmp/telemetry
 
     - name: Wipe workload driver results and client certificates
       ansible.builtin.file:
@@ -72,6 +77,6 @@
         state: absent
       loop:
         - /home/{{ ansible_user | default('evan') }}/workload-results
+        - /home/{{ ansible_user | default('evan') }}/cockroach-certs
         - /home/{{ ansible_user | default('evan') }}/driver-certs
         - /tmp/driver-certs
-        - /tmp/crdb-certs

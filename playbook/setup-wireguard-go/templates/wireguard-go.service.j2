@@ -8,6 +8,7 @@ ConditionPathExists=/dev/net/tun
 Type=simple
 Environment=WG_PROCESS_FOREGROUND=1
 ExecStart={{ wgg_bin }} -f {{ wg_interface }}
+ExecStartPost=/bin/sh -c 'for i in $(seq 1 50); do [ -S /var/run/wireguard/{{ wg_interface }}.sock ] && exit 0; sleep 0.1; done; exit 1'
 ExecStartPost=/sbin/ip addr add {{ wg_addr }}/24 dev {{ wg_interface }}
 ExecStartPost=/sbin/ip link set up dev {{ wg_interface }}
 ExecStartPost=/usr/bin/wg setconf {{ wg_interface }} {{ wg_config_dir }}/{{ wg_interface }}.conf

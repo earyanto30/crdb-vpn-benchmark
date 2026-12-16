@@ -15,6 +15,7 @@ PLAYBOOK_DIR="${PROJECT_DIR}/playbook"
 WORKLOAD_RESULTS_DIR="${PROJECT_DIR}/workload-result"
 STATE_FILE="${PROJECT_DIR}/.pipeline_state"
 NUM_ITERATIONS=5
+CRDB_INSECURE="${CRDB_INSECURE:-true}"
 
 # --- State & Checkpoint Management ---
 is_step_done() {
@@ -240,6 +241,28 @@ save_and_transfer_benchmark() {
     cp -f "${PLAYBOOK_DIR}/tmp"/benchmark*.csv "${dest_dir}/" 2>/dev/null || true
   fi
 
+  # Unpack per-node live OS telemetry archives fetched by Ansible
+  if ls "${PLAYBOOK_DIR}/tmp"/telemetry-*.tar.gz >/dev/null 2>&1; then
+    mkdir -p "${dest_dir}/telemetry"
+    local combined_csv="${dest_dir}/telemetry/telemetry-summary.csv"
+    rm -f "${combined_csv}"
+    for tb in "${PLAYBOOK_DIR}/tmp"/telemetry-*.tar.gz; do
+      local node_name
+      node_name="$(basename "${tb}" .tar.gz)"
+      node_name="${node_name#telemetry-}"
+      mkdir -p "${dest_dir}/telemetry/${node_name}"
+      tar -xzf "${tb}" -C "${dest_dir}/telemetry/${node_name}" 2>/dev/null || true
+      if [[ -f "${dest_dir}/telemetry/${node_name}/telemetry-summary.csv" ]]; then
+        if [[ ! -f "${combined_csv}" ]]; then
+          cat "${dest_dir}/telemetry/${node_name}/telemetry-summary.csv" > "${combined_csv}"
+        else
+          tail -n +2 "${dest_dir}/telemetry/${node_name}/telemetry-summary.csv" >> "${combined_csv}"
+        fi
+      fi
+      rm -f "${tb}"
+    done
+  fi
+
   # Update scenario-level summary CSV if available
   if [[ -f "${dest_dir}/benchmark.csv" ]]; then
     mkdir -p "${WORKLOAD_RESULTS_DIR}/${scenario}"
@@ -247,6 +270,26 @@ save_and_transfer_benchmark() {
   fi
 
   say_success "Benchmark results successfully saved to ${dest_dir}"
+}
+
+run_net_baseline() {
+  local scenario="$1"
+  local mode="$2"
+  local dest_dir="${WORKLOAD_RESULTS_DIR}/${scenario}/net-baseline"
+
+  say_step "Running pre-workload network baseline (${scenario}, mode=${mode})"
+  mkdir -p "${PLAYBOOK_DIR}/tmp" "${dest_dir}"
+
+  ansible-playbook -i "${INVENTORY}" "${PLAYBOOK_DIR}/telemetry/net-baseline.yml" \
+    -e telemetry_mode="${mode}" \
+    -e telemetry_scenario="${scenario}"
+
+  local tb="${PLAYBOOK_DIR}/tmp/net-baseline-${scenario}.tar.gz"
+  if [[ -f "${tb}" ]]; then
+    tar -xzf "${tb}" -C "${dest_dir}"
+    rm -f "${tb}"
+  fi
+  say_success "Network baseline saved to ${dest_dir}"
 }
 
 ## --- Cluster Baseline Reset via Ansible (In-Place Reset) ---
@@ -334,7 +377,8 @@ main() {
   else
     say_info "Bootstrapping CockroachDB cluster (direct mode)..."
     ansible-playbook -i "${INVENTORY}" "${PLAYBOOK_DIR}/setup-cockroachdb/create-cluster.yml" \
-      -e crdb_advertise_mode=direct
+      -e crdb_advertise_mode=direct \
+      -e crdb_insecure="${CRDB_INSECURE}"
     mark_step_done "direct_crdb_bootstrap"
   fi
 
@@ -343,7 +387,8 @@ main() {
   else
     say_info "Joining CockroachDB nodes to cluster (direct mode)..."
     ansible-playbook -i "${INVENTORY}" "${PLAYBOOK_DIR}/setup-cockroachdb/join-cluster.yml" \
-      -e crdb_advertise_mode=direct
+      -e crdb_advertise_mode=direct \
+      -e crdb_insecure="${CRDB_INSECURE}"
     mark_step_done "direct_crdb_join"
   fi
 
@@ -351,8 +396,16 @@ main() {
     say_info "Workload driver setup (direct mode) already completed. Skipping."
   else
     say_info "Setting up workload driver..."
-    ansible-playbook -i "${INVENTORY}" "${PLAYBOOK_DIR}/setup-workload-driver/setup.yml"
+    ansible-playbook -i "${INVENTORY}" "${PLAYBOOK_DIR}/setup-workload-driver/setup.yml" \
+      -e driver_insecure="${CRDB_INSECURE}"
     mark_step_done "direct_workload_setup"
+  fi
+
+  if is_step_done "direct_net_baseline"; then
+    say_info "Network baseline (direct mode) already completed. Skipping."
+  else
+    run_net_baseline "direct" "direct"
+    mark_step_done "direct_net_baseline"
   fi
 
   for iter in $(seq 1 "${NUM_ITERATIONS}"); do
@@ -360,7 +413,8 @@ main() {
       say_info "Scenario 1 (Direct) — Benchmark Iteration ${iter}/${NUM_ITERATIONS} already completed. Skipping."
     else
       say_step "Scenario 1 (Direct) — Benchmark Iteration ${iter}/${NUM_ITERATIONS}"
-      ansible-playbook -i "${INVENTORY}" "${PLAYBOOK_DIR}/setup-workload-driver/benchmark.yml"
+      ansible-playbook -i "${INVENTORY}" "${PLAYBOOK_DIR}/setup-workload-driver/benchmark.yml" \
+        -e driver_insecure="${CRDB_INSECURE}"
       save_and_transfer_benchmark "direct" "${iter}"
       mark_step_done "direct_benchmark_iter_${iter}"
     fi
@@ -402,7 +456,8 @@ main() {
   else
     say_info "Bootstrapping CockroachDB cluster (wireguard mode)..."
     ansible-playbook -i "${INVENTORY}" "${PLAYBOOK_DIR}/setup-cockroachdb/create-cluster.yml" \
-      -e crdb_advertise_mode=wireguard
+      -e crdb_advertise_mode=wireguard \
+      -e crdb_insecure="${CRDB_INSECURE}"
     mark_step_done "wireguard_crdb_bootstrap"
   fi
 
@@ -411,7 +466,8 @@ main() {
   else
     say_info "Joining CockroachDB nodes to cluster (wireguard mode)..."
     ansible-playbook -i "${INVENTORY}" "${PLAYBOOK_DIR}/setup-cockroachdb/join-cluster.yml" \
-      -e crdb_advertise_mode=wireguard
+      -e crdb_advertise_mode=wireguard \
+      -e crdb_insecure="${CRDB_INSECURE}"
     mark_step_done "wireguard_crdb_join"
   fi
 
@@ -419,8 +475,16 @@ main() {
     say_info "Workload driver setup (wireguard mode) already completed. Skipping."
   else
     say_info "Setting up workload driver..."
-    ansible-playbook -i "${INVENTORY}" "${PLAYBOOK_DIR}/setup-workload-driver/setup.yml"
+    ansible-playbook -i "${INVENTORY}" "${PLAYBOOK_DIR}/setup-workload-driver/setup.yml" \
+      -e driver_insecure="${CRDB_INSECURE}"
     mark_step_done "wireguard_workload_setup"
+  fi
+
+  if is_step_done "wireguard_net_baseline"; then
+    say_info "Network baseline (wireguard mode) already completed. Skipping."
+  else
+    run_net_baseline "wireguard" "wireguard"
+    mark_step_done "wireguard_net_baseline"
   fi
 
   for iter in $(seq 1 "${NUM_ITERATIONS}"); do
@@ -428,7 +492,8 @@ main() {
       say_info "Scenario 2 (WireGuard) — Benchmark Iteration ${iter}/${NUM_ITERATIONS} already completed. Skipping."
     else
       say_step "Scenario 2 (WireGuard) — Benchmark Iteration ${iter}/${NUM_ITERATIONS}"
-      ansible-playbook -i "${INVENTORY}" "${PLAYBOOK_DIR}/setup-workload-driver/benchmark.yml"
+      ansible-playbook -i "${INVENTORY}" "${PLAYBOOK_DIR}/setup-workload-driver/benchmark.yml" \
+        -e driver_insecure="${CRDB_INSECURE}"
       save_and_transfer_benchmark "wireguard" "${iter}"
       mark_step_done "wireguard_benchmark_iter_${iter}"
     fi
@@ -470,7 +535,8 @@ main() {
   else
     say_info "Bootstrapping CockroachDB cluster (wireguard mode)..."
     ansible-playbook -i "${INVENTORY}" "${PLAYBOOK_DIR}/setup-cockroachdb/create-cluster.yml" \
-      -e crdb_advertise_mode=wireguard
+      -e crdb_advertise_mode=wireguard \
+      -e crdb_insecure="${CRDB_INSECURE}"
     mark_step_done "wireguard_go_crdb_bootstrap"
   fi
 
@@ -479,7 +545,8 @@ main() {
   else
     say_info "Joining CockroachDB nodes to cluster (wireguard mode)..."
     ansible-playbook -i "${INVENTORY}" "${PLAYBOOK_DIR}/setup-cockroachdb/join-cluster.yml" \
-      -e crdb_advertise_mode=wireguard
+      -e crdb_advertise_mode=wireguard \
+      -e crdb_insecure="${CRDB_INSECURE}"
     mark_step_done "wireguard_go_crdb_join"
   fi
 
@@ -487,8 +554,16 @@ main() {
     say_info "Workload driver setup (wireguard-go mode) already completed. Skipping."
   else
     say_info "Setting up workload driver..."
-    ansible-playbook -i "${INVENTORY}" "${PLAYBOOK_DIR}/setup-workload-driver/setup.yml"
+    ansible-playbook -i "${INVENTORY}" "${PLAYBOOK_DIR}/setup-workload-driver/setup.yml" \
+      -e driver_insecure="${CRDB_INSECURE}"
     mark_step_done "wireguard_go_workload_setup"
+  fi
+
+  if is_step_done "wireguard_go_net_baseline"; then
+    say_info "Network baseline (wireguard-go mode) already completed. Skipping."
+  else
+    run_net_baseline "wireguard-go" "wireguard"
+    mark_step_done "wireguard_go_net_baseline"
   fi
 
   for iter in $(seq 1 "${NUM_ITERATIONS}"); do
@@ -496,7 +571,8 @@ main() {
       say_info "Scenario 3 (WireGuard-Go) — Benchmark Iteration ${iter}/${NUM_ITERATIONS} already completed. Skipping."
     else
       say_step "Scenario 3 (WireGuard-Go) — Benchmark Iteration ${iter}/${NUM_ITERATIONS}"
-      ansible-playbook -i "${INVENTORY}" "${PLAYBOOK_DIR}/setup-workload-driver/benchmark.yml"
+      ansible-playbook -i "${INVENTORY}" "${PLAYBOOK_DIR}/setup-workload-driver/benchmark.yml" \
+        -e driver_insecure="${CRDB_INSECURE}"
       save_and_transfer_benchmark "wireguard-go" "${iter}"
       mark_step_done "wireguard_go_benchmark_iter_${iter}"
     fi
